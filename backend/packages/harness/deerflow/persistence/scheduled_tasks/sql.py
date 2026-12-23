@@ -507,6 +507,11 @@ class ScheduledTaskRepository:
             )
             if limit <= 0:
                 return []
+            if session.get_bind().dialect.name == "sqlite":
+                # SQLite ignores FOR UPDATE. Take the writer before the
+                # candidate read so a pause or edit cannot commit between
+                # selecting an enabled task and assigning its dispatch lease.
+                await session.execute(text("BEGIN IMMEDIATE"))
             stmt = (
                 select(ScheduledTaskRow)
                 .where(

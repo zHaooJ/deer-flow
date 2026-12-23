@@ -31,8 +31,8 @@ change to a query, a lock or a JSON predicate is verified on both dialects.
 - **`BEGIN IMMEDIATE` locks the whole SQLite database for writes.** Do slow work
   before you open the transaction, and lock only to revalidate and publish.
   Otherwise unrelated writers fail with `database is locked`.
-- **`FOR UPDATE SKIP LOCKED` does not serialize SQLite readers.** A claim on
-  SQLite reserves the writer before it selects.
+- **SQLite ignores `FOR UPDATE SKIP LOCKED`.** Reserve the writer before
+  selecting claims, including due tasks.
 - **Managed subagent updates lock before reading `updated_at`.** Peer registry
   caches depend on each committed update advancing that timestamp.
 - **A create-or-update by unique key must survive two first writers.** Both can

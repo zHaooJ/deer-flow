@@ -18,10 +18,10 @@ enforced), with a fake ``launch_run`` that only records launches.
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import update
+from sqlalchemy import event, update
 
 from app.scheduler.service import ScheduledTaskService
 from deerflow.config.database_config import DatabaseConfig
@@ -242,6 +242,58 @@ async def test_partial_unique_index_enforces_one_active_run_per_task(tmp_path):
         assert await run_repo.has_active_runs("t1") is False
         await run_repo.create(run_record_id="r5", task_id="t1", thread_id="th5", scheduled_for=now, trigger="scheduled", status="queued")
         assert await run_repo.has_active_runs("t1") is True
+    finally:
+        await close_engine()
+
+
+@pytest.mark.parametrize("change", ["pause", "reschedule"])
+async def test_due_claim_respects_concurrent_change(tmp_path, change):
+    await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)))
+    try:
+        sf = get_session_factory()
+        holding, resume, claiming = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        repo = _PausingTaskRepo(sf, holding=holding, resume=resume)
+        now = datetime.now(UTC)
+        await _seed_task(repo, "due", next_run_at=now)
+        later = now + timedelta(days=1)
+
+        # The user holds the SQLite writer. Let the claim reach its first
+        # write attempt before allowing the user's transaction to commit.
+        def observe_write(conn, cursor, statement, parameters, context, executemany):
+            if statement.upper().startswith(("BEGIN IMMEDIATE", "UPDATE")):
+                claiming.set()
+
+        async with sf() as session:
+            engine = session.get_bind()
+
+        if change == "pause":
+            edit = repo.pause_with_queue_cancellation("due", user_id="user-1", error="paused", now=now)
+        else:
+            edit = repo.update("due", user_id="user-1", updates={"next_run_at": later}, require_mutable=True)
+        writer = asyncio.create_task(edit)
+        pending = [writer]
+        try:
+            await asyncio.wait_for(holding.wait(), timeout=5)
+            event.listen(engine, "before_cursor_execute", observe_write)
+            try:
+                claim = asyncio.create_task(repo.claim_due_tasks(now=now, lease_owner="worker", lease_seconds=120, limit=10))
+                pending.append(claim)
+                await asyncio.wait_for(claiming.wait(), timeout=5)
+            finally:
+                event.remove(engine, "before_cursor_execute", observe_write)
+        finally:
+            resume.set()
+            await asyncio.gather(*pending)
+
+        assert claim.result() == []
+        task = await repo.get("due", user_id="user-1")
+        assert task["lease_owner"] is None
+        if change == "pause":
+            assert writer.result() == "paused"
+            assert task["status"] == "paused"
+        else:
+            assert task["status"] == "enabled"
+            assert datetime.fromisoformat(task["next_run_at"]) == later
     finally:
         await close_engine()
 
