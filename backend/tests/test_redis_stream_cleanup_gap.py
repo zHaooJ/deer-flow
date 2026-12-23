@@ -930,6 +930,75 @@ async def test_sse_keeps_waiting_for_nonexpired_terminal_producer(producer_state
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("cleanup_bridge", BACKENDS, indirect=True)
+@pytest.mark.parametrize("observer", ["join", "stream", "wait", "heartbeat"])
+async def test_fenced_worker_observes_peer_recovery_after_cleanup(cleanup_bridge, observer):
+    from app.gateway.services import sse_consumer, wait_for_run_completion
+    from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+    store = MemoryRunStore()
+    owner = RunManager(store=store, worker_id="old")
+    peer = RunManager(store=store, worker_id="peer")
+    record = await owner.create_or_reject("cleanup-thread")
+    run_id = record.run_id
+    stream = None
+    try:
+        await owner.set_status(run_id, RunStatus.running)
+        await cleanup_bridge.publish(run_id, "values", {"step": 1})
+        subscription = cleanup_bridge.subscribe(run_id)
+        try:
+            cursor = (await anext(subscription)).id
+        finally:
+            await subscription.aclose()
+
+        assert await owner._mark_ownership_lost(record, reason="lost lease")
+        if observer == "heartbeat":
+            # The stream is already gone but recovery has not committed yet.
+            # A reconnect must wait for the durable row before reporting a gap.
+            await cleanup_bridge.cleanup(run_id)
+            request = _ConnectedRequest()
+            request.headers = {"Last-Event-ID": cursor}
+            stream = sse_consumer(cleanup_bridge, record, request, owner, apply_on_disconnect=False)
+            with anyio.fail_after(3):
+                assert await anext(stream) == ": heartbeat\n\n"
+
+        recovered = await peer.reconcile_orphaned_inflight_runs(error="peer recovered", stop_reason=ORPHAN_RECOVERY_STOP_REASON)
+        assert [run.run_id for run in recovered] == [run_id]
+        if observer != "heartbeat":
+            await cleanup_bridge.publish_end(run_id)
+            await cleanup_bridge.cleanup(run_id)
+
+        with anyio.fail_after(3):
+            if observer == "heartbeat":
+                assert (await anext(stream)).startswith("event: gap\n")
+            elif observer == "wait":
+                assert await wait_for_run_completion(cleanup_bridge, record, _ConnectedRequest(), owner, apply_on_disconnect=False)
+                result = await thread_runs._refresh_store_backed_run(owner, record)
+                assert result.error == "peer recovered"
+                assert result.stop_reason == ORPHAN_RECOVERY_STOP_REASON
+            else:
+                app = make_authed_test_app()
+                app.include_router(thread_runs.router)
+                app.state.run_manager = owner
+                app.state.stream_bridge = cleanup_bridge
+                path = f"/api/threads/{record.thread_id}/runs/{run_id}/{observer}"
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                    response = await client.get(path, headers={"Last-Event-ID": cursor})
+                assert response.status_code == 200
+                assert [line for line in response.text.splitlines() if line.startswith("event: ")] == ["event: gap"]
+                assert json.loads(next(line[6:] for line in response.text.splitlines() if line.startswith("data: ")))["requested_event_id"] == cursor
+
+        assert await owner.get(run_id) is record
+        assert record.ownership_lost and not record.terminal_status_persisted
+    finally:
+        if stream is not None:
+            await stream.aclose()
+        await cleanup_bridge.cleanup(run_id)
+        await owner.shutdown()
+        await peer.shutdown()
+
+
+@pytest.mark.anyio
 async def test_sse_keeps_waiting_for_uncommitted_local_terminal_status():
     from app.gateway.services import sse_consumer
     from deerflow.runtime.runs.store.memory import MemoryRunStore

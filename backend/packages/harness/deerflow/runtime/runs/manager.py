@@ -1287,6 +1287,26 @@ class RunManager:
             logger.warning("Failed to map store row for run %s", run_id, exc_info=True)
             return None
 
+    async def get_fenced_snapshot(self, record: RunRecord) -> RunRecord | None:
+        """Observe a peer's result without replacing the fenced worker's record.
+
+        get() deliberately retains local task identity through teardown. Its
+        unconfirmed error cannot tell a reader whether a peer has finished.
+        """
+        if not record.ownership_lost or record.evicted or self._store is None:
+            return None
+        try:
+            row = await self._store.get(record.run_id, user_id=record.user_id)
+            if row is None or record.evicted:
+                return None
+            snapshot = self._record_from_store(row)
+        except Exception:
+            logger.warning("Failed to refresh fenced run %s", record.run_id, exc_info=True)
+            return None
+        if snapshot.thread_id != record.thread_id or snapshot.user_id != record.user_id or snapshot.run_incarnation != record.run_incarnation:
+            return None
+        return snapshot
+
     async def aget(
         self,
         run_id: str,

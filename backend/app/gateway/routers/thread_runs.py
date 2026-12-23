@@ -221,7 +221,9 @@ def _scope_http_run_idempotency_key(request: Request, thread_id: str, key: str |
 
 
 async def _refresh_store_backed_run(run_mgr: Any, record: Any) -> Any:
-    """Overlay durable status/error/stop reason onto a hydrated store-only record."""
+    """Read a peer's outcome without modifying a fenced local execution."""
+    if getattr(record, "ownership_lost", False):
+        return await run_mgr.get_fenced_snapshot(record) or record
     if not getattr(record, "store_only", False):
         return record
     store = getattr(run_mgr, "_store", None)

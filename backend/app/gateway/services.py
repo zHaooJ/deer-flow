@@ -447,6 +447,15 @@ async def _terminal_record_stream_missing(bridge: StreamBridge, record: RunRecor
     )
 
 
+async def _stream_observation_record(record: RunRecord, run_mgr: RunManager, *, refresh: bool = False) -> RunRecord:
+    """Use the peer's durable outcome once this worker has lost ownership."""
+    if record.ownership_lost:
+        return await run_mgr.get_fenced_snapshot(record) or record
+    if refresh and record.store_only:
+        return await run_mgr.get(record.run_id, user_id=record.user_id) or record
+    return record
+
+
 async def _orphan_recovery_observed_after_heartbeat(
     record: RunRecord,
     run_mgr: RunManager,
@@ -468,14 +477,10 @@ async def _orphan_recovery_observed_after_heartbeat(
     row committed but the process died before publishing END. Untracked streams
     retain the historical conservative behavior.
     """
-    refreshed = await run_mgr.get(record.run_id, user_id=record.user_id)
-    if check_missing_stream:
-        # A peer's admission snapshot can still say running after the owner
-        # finished and cleaned up. Reuse this heartbeat's owner-scoped read.
-        current = refreshed if record.store_only and refreshed is not None else record
-        if await _terminal_record_stream_missing(bridge, current):
-            return _TERMINAL_STREAM_MISSING
-    if refreshed is None or not _run_is_terminal(refreshed):
+    refreshed = await _stream_observation_record(record, run_mgr, refresh=True)
+    if check_missing_stream and await _terminal_record_stream_missing(bridge, refreshed):
+        return _TERMINAL_STREAM_MISSING
+    if not _run_is_terminal(refreshed):
         return None
     if refreshed.stop_reason in (
         ORPHAN_RECOVERY_STOP_REASON,
@@ -3864,7 +3869,8 @@ async def sse_consumer(
             )
         return format_sse("end", None)
 
-    if await _terminal_record_stream_missing(bridge, record):
+    initial = await _stream_observation_record(record, run_mgr)
+    if await _terminal_record_stream_missing(bridge, initial):
         yield missing_stream_frame()
         return
 
@@ -4043,7 +4049,8 @@ async def _consume_until_terminal(bridge: StreamBridge, record: RunRecord, run_m
     """
     # Probe in the consumer task so memory cleanup cannot run between the
     # check and subscribe, which would recreate an empty stream.
-    if await _terminal_record_stream_missing(bridge, record):
+    initial = await _stream_observation_record(record, run_mgr)
+    if await _terminal_record_stream_missing(bridge, initial):
         return True
 
     resume_from_event_id: str | None = None
@@ -4061,8 +4068,8 @@ async def _consume_until_terminal(bridge: StreamBridge, record: RunRecord, run_m
                     # event replay. Resume at the retained tail rather than
                     # treating a bridge gap as a client disconnect.
                     if entry.latest_available_event_id is None:
-                        current = await run_mgr.get(record.run_id, user_id=record.user_id) if record.store_only else record
-                        if current is not None and await _terminal_record_stream_missing(bridge, current):
+                        current = await _stream_observation_record(record, run_mgr, refresh=True)
+                        if await _terminal_record_stream_missing(bridge, current):
                             return True
                     resume_from_event_id = entry.latest_available_event_id
                     gap_seen = True

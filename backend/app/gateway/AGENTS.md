@@ -65,11 +65,10 @@ replay, archive), [run event stream](../../docs/RUN_EVENT_STREAM.md),
   a write that landed during the model call rejects the stale objective
   instead of clobbering the newer state, and the model call itself passes the
   same `authorize_model_use` admission as the suggestions route.
-- **Several workers.** In-memory run records exist only on the worker that owns the
-  run. Cancel, takeover and orphan recovery are compare-and-set operations on the
-  run store; use the store's claim and cancel primitives so that a lease renewal
-  between your read and your write is not overwritten. Multi-worker deployments
-  need `run_events.backend: db`.
+- **Several workers.** Set `run_events.backend: db`. Use store CAS for cancel,
+  takeover and recovery to preserve concurrent renewals. After lease loss,
+  observe a detached store snapshot for SSE and waits. Keep the local task
+  fenced and report lost replay history before emitting END.
 - **Idempotency keys.** Scope an external `Idempotency-Key` to its owner and thread
   before it reaches `RunManager`; the manager's index is process-wide.
 - **`/wait` on a reused run** returns the durable run status and error. The latest
